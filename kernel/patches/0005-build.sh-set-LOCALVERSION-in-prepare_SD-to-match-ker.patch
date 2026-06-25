@@ -1,0 +1,47 @@
+From bf5e4ef89d8281dbd9dc744733cabc4ef1d3c18d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Filip=20Lewi=C5=84ski?= <filip.lewinski@3mdeb.com>
+Date: Thu, 25 Jun 2026 18:06:25 +0200
+Subject: [PATCH 5/5] build.sh: set LOCALVERSION in prepare_SD to match kernel
+ vermagic
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+prepare_SD runs make without LOCALVERSION, so with CONFIG_LOCALVERSION_AUTO=n
+scripts/setlocalversion appends a stray "+" to the module vermagic. The kernel
+image (built by build(), which exports LOCALVERSION="$gitbranch") has none, so
+modprobe rejects every module:
+
+version magic '6.12.82-bpi-r2+ ...' should be '6.12.82-bpi-r2 ...'
+modprobe: ERROR: could not insert 'lima': Exec format error
+
+Export LOCALVERSION the same way build() does so the modules match the kernel.
+
+Belongs with the other prepare_SD build fix; keep it as a build.sh commit so it
+travels when build.sh is cherry-picked.
+
+Signed-off-by: Filip Lewiński <filip.lewinski@3mdeb.com>
+---
+ build.sh | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/build.sh b/build.sh
+index 25fda5636b0f..37719fbeef77 100755
+--- a/build.sh
++++ b/build.sh
+@@ -960,6 +960,12 @@ function prepare_SD {
+ 	# modpost fails with "vmlinux.o is missing" if vmlinux wasn't built here. The
+ 	# bare make (default "all" target = vmlinux + image + modules) is a fast no-op
+ 	# when the dir is already up to date, and rebuilds whatever is missing if not.
++	#
++	# Match build()'s LOCALVERSION so the modules get the SAME vermagic / uname -r
++	# as the kernel image. Without this, setlocalversion appends a stray "+"
++	# (CONFIG_LOCALVERSION_AUTO=n + LOCALVERSION unset) and modprobe rejects the
++	# modules: "version magic '...-bpi-r2+' should be '...-bpi-r2'".
++	export LOCALVERSION="${gitbranch}"
+ 	make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE KBUILD_OUTPUT=$KBUILD_OUTPUT olddefconfig
+ 	make -j${numproc} ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE KBUILD_OUTPUT=$KBUILD_OUTPUT
+ 	make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE KBUILD_OUTPUT=$KBUILD_OUTPUT \
+-- 
+2.52.0
+

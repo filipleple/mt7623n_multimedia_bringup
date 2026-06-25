@@ -1,0 +1,753 @@
+From a6af593cf3d9ea5a142b20e7a7dfa1a6bcffa586 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Filip=20Lewi=C5=84ski?= <filip.lewinski@3mdeb.com>
+Date: Thu, 25 Jun 2026 14:05:51 +0200
+Subject: [PATCH 4/5]  misc: mtk-vcodec-shim: add MT7623 /dev/Vcodec shim for
+ prebuilt VPU userspace
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The MT7623N (BPI-R2) hardware video decoder has no mainline driver: the
+working stack is a prebuilt armhf userspace (libvcodec_utility.so ->
+libvcodecdrv.so) that drives the VPU by direct register programming through a
+/dev/Vcodec char device. The android-mtk-3.18 "videocodec" driver it targets
+does not build on mainline (mtk_smi_larb_get() was removed, there is no
+drivers/misc/mediatek/ tree, and it depends on the BSP VAL/HAL framework).
+
+Add a minimal modern re-implementation providing exactly the recovered ABI:
+
+- /dev/Vcodec misc device;
+- mmap() of the VDEC register banks (0x16000000 + 0x16020000..0x16028fff,
+noncached) and of driver-allocated DMA-coherent buffers;
+- the _IOW('M', nr) ioctl family: real LOCKHW/UNLOCKHW (mutex), WAITISR,
+ALLOC/FREE_NON_CACHE_BUFFER, GET_CORE_NUMBER; the rest no-op success;
+- VDEC power via a PM device link to larb1 + pm_runtime_resume_and_get(),
+the same pattern as the lima MT7623 SMI-larb fix (pulls up
+MT2701_POWER_DOMAIN_VDEC + CLK_VDEC_CKGEN/CLK_VDEC_LARB);
+- poll-based decode completion (VDEC_BASE+0xA4 bit16), because the MT7623
+VDEC GIC SPI is not published in the datasheet or any device tree.
+
+The ioctl numbers and argument structs are vendored byte-identical from the
+android driver so the prebuilt blob sees an unchanged ABI. Wire up Kconfig,
+Makefile, the vcodec@16020000 DT node in mt7623n.dtsi, and enable
+CONFIG_MTK_VCODEC_SHIM=y in mt7623n_evb_fwu_defconfig.
+
+Signed-off-by: Filip Lewiński <filip.lewinski@3mdeb.com>
+---
+ arch/arm/boot/dts/mediatek/mt7623n.dtsi       |  14 +
+ arch/arm/configs/mt7623n_evb_fwu_defconfig    |   1 +
+ drivers/misc/Kconfig                          |   1 +
+ drivers/misc/Makefile                         |   1 +
+ drivers/misc/mtk-vcodec-shim/Kconfig          |  13 +
+ drivers/misc/mtk-vcodec-shim/Makefile         |   2 +
+ drivers/misc/mtk-vcodec-shim/README.md        |  47 +++
+ drivers/misc/mtk-vcodec-shim/vcodec_shim.c    | 395 ++++++++++++++++++
+ .../misc/mtk-vcodec-shim/vcodec_shim_abi.h    | 155 +++++++
+ 9 files changed, 629 insertions(+)
+ create mode 100644 drivers/misc/mtk-vcodec-shim/Kconfig
+ create mode 100644 drivers/misc/mtk-vcodec-shim/Makefile
+ create mode 100644 drivers/misc/mtk-vcodec-shim/README.md
+ create mode 100644 drivers/misc/mtk-vcodec-shim/vcodec_shim.c
+ create mode 100644 drivers/misc/mtk-vcodec-shim/vcodec_shim_abi.h
+
+diff --git a/arch/arm/boot/dts/mediatek/mt7623n.dtsi b/arch/arm/boot/dts/mediatek/mt7623n.dtsi
+index ee81bbf89a70..a72799099bff 100644
+--- a/arch/arm/boot/dts/mediatek/mt7623n.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt7623n.dtsi
+@@ -81,6 +81,20 @@ larb1: larb@16010000 {
+ 		power-domains = <&scpsys MT2701_POWER_DOMAIN_VDEC>;
+ 	};
+ 
++	/*
++	 * VDEC register block (0x16020000..0x16028fff). Drives /dev/Vcodec for
++	 * the prebuilt MTK VPU userspace via the mtk-vcodec-shim driver. Power
++	 * comes from larb1 (MT2701_POWER_DOMAIN_VDEC + CLK_VDEC_CKGEN/LARB) via
++	 * a PM device link, mirroring the mali/larb0 wiring above. No "interrupts"
++	 * property: the shim polls decode-done (the MT7623 VDEC GIC SPI is
++	 * undocumented). VDEC_SYS @0x16000000 is reached via vdecsys/mmap, not here.
++	 */
++	vcodec: vcodec@16020000 {
++		compatible = "mediatek,mt7623-vcodec-shim";
++		reg = <0 0x16020000 0 0x9000>;
++		mediatek,larb = <&larb1>;
++	};
++
+ 	larb2: larb@15001000 {
+ 		compatible = "mediatek,mt7623-smi-larb",
+ 			     "mediatek,mt2701-smi-larb";
+diff --git a/arch/arm/configs/mt7623n_evb_fwu_defconfig b/arch/arm/configs/mt7623n_evb_fwu_defconfig
+index e5632b20d0ef..7eb63b6aa260 100644
+--- a/arch/arm/configs/mt7623n_evb_fwu_defconfig
++++ b/arch/arm/configs/mt7623n_evb_fwu_defconfig
+@@ -334,6 +334,7 @@ CONFIG_COMMON_CLK_MT2701_ETHSYS=y
+ CONFIG_ARM_TIMER_SP804=y
+ CONFIG_MTK_IOMMU_V1=y
+ CONFIG_MTK_PMIC_WRAP=y
++CONFIG_MTK_VCODEC_SHIM=y
+ CONFIG_IIO=y
+ CONFIG_RESET_CONTROLLER=y
+ CONFIG_PHY_MT65XX_USB3=y
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 3fe7e2a9bd29..2f1cadba7636 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -628,4 +628,5 @@ source "drivers/misc/uacce/Kconfig"
+ source "drivers/misc/pvpanic/Kconfig"
+ source "drivers/misc/mchp_pci1xxxx/Kconfig"
+ source "drivers/misc/keba/Kconfig"
++source "drivers/misc/mtk-vcodec-shim/Kconfig"
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index a9f94525e181..4de8dafa7461 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,3 +72,4 @@ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
+ obj-y				+= keba/
++obj-$(CONFIG_MTK_VCODEC_SHIM)	+= mtk-vcodec-shim/
+diff --git a/drivers/misc/mtk-vcodec-shim/Kconfig b/drivers/misc/mtk-vcodec-shim/Kconfig
+new file mode 100644
+index 000000000000..2ab8dc880788
+--- /dev/null
++++ b/drivers/misc/mtk-vcodec-shim/Kconfig
+@@ -0,0 +1,13 @@
++config MTK_VCODEC_SHIM
++	tristate "MediaTek MT7623 /dev/Vcodec shim (prebuilt VPU userspace)"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF
++	help
++	  Minimal char-device shim that exposes /dev/Vcodec with the ABI the
++	  prebuilt MediaTek armhf VPU userspace (libvcodec_utility.so) expects:
++	  mmap of the VDEC register banks and DMA working buffers, the
++	  _IOW('M', ...) ioctl family, SMI-larb power via a device link, and
++	  poll-based decode completion. Intended for the BananaPi BPI-R2
++	  (MT7623N) hardware video decoder bring-up.
++
++	  If unsure, say N.
+diff --git a/drivers/misc/mtk-vcodec-shim/Makefile b/drivers/misc/mtk-vcodec-shim/Makefile
+new file mode 100644
+index 000000000000..a9945be38655
+--- /dev/null
++++ b/drivers/misc/mtk-vcodec-shim/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_MTK_VCODEC_SHIM) += vcodec_shim.o
+diff --git a/drivers/misc/mtk-vcodec-shim/README.md b/drivers/misc/mtk-vcodec-shim/README.md
+new file mode 100644
+index 000000000000..08a77d444f95
+--- /dev/null
++++ b/drivers/misc/mtk-vcodec-shim/README.md
+@@ -0,0 +1,47 @@
++# mtk-vcodec-shim — MT7623 /dev/Vcodec
++
++Minimal char-device shim giving the prebuilt MediaTek armhf VPU userspace
++(`libvcodec_utility.so` → `/dev/Vcodec`) what it needs to drive the MT7623N
++hardware video decoder by direct register programming. Replaces the
++android-mtk-3.18 `videocodec` BSP driver, which doesn't build on mainline
++(removed `mtk_smi_larb_get`, no `drivers/misc/mediatek/`, no VAL/HAL framework).
++
++See `../../../../MT7623N_VPU_RESEARCH_BRIEFING.md` (in the vpu-bringup workspace)
++for how the ABI was recovered.
++
++## Files
++- `vcodec_shim_abi.h` — ioctl numbers + arg structs, vendored byte-identical from
++  the android driver (the ABI contract with the blob; do not "tidy").
++- `vcodec_shim.c`     — the driver.
++
++## What it implements
++- `/dev/Vcodec` (misc device).
++- `mmap`: VDEC register banks (`0x16000000` + `0x16020000..0x16028fff`, noncached)
++  and driver-allocated DMA-coherent buffers (`dma_mmap_coherent`).
++- ioctls `_IOW('M', …)`: real LOCKHW/UNLOCKHW (mutex), WAITISR (poll), ALLOC/FREE
++  buffer, GET_CORE_NUMBER=1; everything else no-op success.
++- VDEC power: PM device link to `larb1` + `pm_runtime_resume_and_get` (same as the
++  lima MT7623 larb fix) — pulls up `MT2701_POWER_DOMAIN_VDEC` + `CLK_VDEC_CKGEN/LARB`.
++- Decode completion: **polls** `VDEC_BASE+0xA4` bit16 (the MT7623 VDEC GIC SPI is
++  undocumented). No IRQ used.
++
++## Build
++`CONFIG_MTK_VCODEC_SHIM=y` is in `mt7623n_evb_fwu_defconfig`. Builds with the kernel
++(uImage + `mt7623n-bananapi-bpi-r2.dtb`). DT node `vcodec@16020000` is in
++`mt7623n.dtsi`.
++
++## First-boot checks
++- `dmesg | grep vcodec-shim` → "/dev/Vcodec ready (vdec@16020000, larb powered)".
++- `ls -l /dev/Vcodec` exists.
++- No `-EPROBE_DEFER` loop (means larb1 didn't bind — check `MTK_SMI`/scpsys).
++- Push the armhf blobs, run an OMX decode / `omx_ut`.
++
++## Likely next tweaks
++- `WAITISR` currently returns `u4IrqStatus[0] = done-reg`; if the lib needs specific
++  status registers post-decode, capture more from the VLD/MISC banks.
++- M4U/IOMMU: the `vcodec` node has no `iommus` (M4U bypass) so `dma_alloc_coherent`
++  hands out physical addresses the VPU can reach directly. If decode output is
++  corrupt/faults, revisit IOMMU attach.
++- To go interrupt-driven later: add `interrupts = <GIC_SPI N IRQ_TYPE_LEVEL_LOW>` to
++  the DT node once N is known, and replace the poll in `vcodec_waitisr()` with a
++  completion signalled from a real ISR.
+diff --git a/drivers/misc/mtk-vcodec-shim/vcodec_shim.c b/drivers/misc/mtk-vcodec-shim/vcodec_shim.c
+new file mode 100644
+index 000000000000..1692dc3b02ff
+--- /dev/null
++++ b/drivers/misc/mtk-vcodec-shim/vcodec_shim.c
+@@ -0,0 +1,395 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MT7623 (BPI-R2) /dev/Vcodec shim
++ *
++ * A minimal modern (6.x) re-implementation of the MediaTek android-mtk-3.18
++ * "videocodec" char device, providing exactly the /dev/Vcodec ABI that the
++ * prebuilt armhf userspace (libvcodec_utility.so -> libvcodecdrv.so) needs to
++ * drive the MT7623 VPU by direct register programming:
++ *
++ *   - mmap() of the VDEC register banks (0x16000000 + 0x16020000..0x16028fff),
++ *   - mmap() of driver-allocated DMA-coherent working buffers,
++ *   - the _IOW('M', nr) ioctl family (HW lock, wait-ISR, buffer alloc, ...),
++ *   - VDEC power via an SMI-larb device link (same pattern as the lima fix).
++ *
++ * Decode completion is detected by POLLING the decode-done register, because
++ * the MT7623/MT2701 VDEC GIC SPI is not published anywhere (see the project
++ * briefing). This keeps first light independent of the unknown interrupt.
++ *
++ * Scope: decode-only PoC. Encode / secure / EMI-bandwidth / DVFS ioctls are
++ * accepted as no-op success so the userspace state machine proceeds.
++ */
++
++#define pr_fmt(fmt) "vcodec-shim: " fmt
++
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/mm.h>
++#include <linux/io.h>
++#include <linux/dma-mapping.h>
++#include <linux/slab.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/uaccess.h>
++#include <linux/pm_runtime.h>
++#include <linux/device.h>
++
++#include "vcodec_shim_abi.h"
++
++/* VDEC register windows userspace is allowed to mmap (physical). */
++#define VDEC_SYS_PA	0x16000000UL
++#define VDEC_SYS_SZ	0x00001000UL
++#define VDEC_BLK_PA	0x16020000UL
++#define VDEC_BLK_SZ	0x00009000UL	/* 0x16020000..0x16028fff */
++
++/* Decode-done status lives at VDEC_MISC + 0xA4 (== block base + 0xA4 == 41*4),
++ * bit16 = done; clear by toggling 0x11/~0x10 like the android dec_isr(). */
++#define VDEC_DONE_OFF	0xA4
++#define VDEC_DONE_BIT	BIT(16)
++
++struct vcodec_buf {
++	struct list_head node;
++	dma_addr_t dma;		/* == physical on MT7623 (no IOMMU attach) */
++	void *cpu;
++	size_t size;
++};
++
++struct vcodec_shim {
++	struct device *dev;
++	void __iomem *vdec_base;	/* ioremap of reg[0] (0x16020000) */
++	struct device *larb_dev;
++	struct device_link *larb_link;
++	struct miscdevice mdev;
++	struct mutex hw_lock;		/* serializes HW users (LOCKHW/UNLOCKHW) */
++	struct mutex buf_lock;
++	struct list_head bufs;
++};
++
++static struct vcodec_shim *g_vc;	/* single instance */
++
++/* ------------------------------------------------------------------ mmap */
++
++static int vcodec_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct vcodec_shim *vc = g_vc;
++	unsigned long len = vma->vm_end - vma->vm_start;
++	unsigned long pa = vma->vm_pgoff << PAGE_SHIFT;
++	struct vcodec_buf *b;
++
++	/* 1) register banks -> direct noncached physical mapping */
++	if ((pa >= VDEC_SYS_PA && pa + len <= VDEC_SYS_PA + VDEC_SYS_SZ) ||
++	    (pa >= VDEC_BLK_PA && pa + len <= VDEC_BLK_PA + VDEC_BLK_SZ)) {
++		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++		if (remap_pfn_range(vma, vma->vm_start, vma->vm_pgoff, len,
++				    vma->vm_page_prot))
++			return -EAGAIN;
++		return 0;
++	}
++
++	/* 2) a driver-allocated DMA buffer -> dma_mmap_coherent */
++	mutex_lock(&vc->buf_lock);
++	list_for_each_entry(b, &vc->bufs, node) {
++		if (pa == (unsigned long)b->dma && len <= PAGE_ALIGN(b->size)) {
++			int ret;
++
++			vma->vm_pgoff = 0;	/* map from buffer start */
++			ret = dma_mmap_coherent(vc->dev, vma, b->cpu, b->dma,
++						b->size);
++			mutex_unlock(&vc->buf_lock);
++			return ret;
++		}
++	}
++	mutex_unlock(&vc->buf_lock);
++
++	dev_err(vc->dev, "mmap rejected: pa=0x%lx len=0x%lx\n", pa, len);
++	return -EINVAL;
++}
++
++/* ------------------------------------------------------------- ioctl bits */
++
++static long vcodec_waitisr(struct vcodec_shim *vc, unsigned long arg)
++{
++	VAL_ISR_T isr;
++	unsigned long ms, deadline;
++	u32 done = 0;
++
++	if (copy_from_user(&isr, (void __user *)arg, sizeof(isr)))
++		return -EFAULT;
++
++	ms = isr.u4TimeoutMs ? isr.u4TimeoutMs : 100;
++	deadline = jiffies + msecs_to_jiffies(ms);
++
++	do {
++		done = readl_relaxed(vc->vdec_base + VDEC_DONE_OFF);
++		if (done & VDEC_DONE_BIT) {
++			/* clear interrupt, mirroring android dec_isr() */
++			u32 v = readl_relaxed(vc->vdec_base + VDEC_DONE_OFF);
++
++			writel_relaxed(v | 0x11, vc->vdec_base + VDEC_DONE_OFF);
++			v = readl_relaxed(vc->vdec_base + VDEC_DONE_OFF);
++			writel_relaxed(v & ~0x10, vc->vdec_base + VDEC_DONE_OFF);
++
++			isr.u4IrqStatusNum = 1;
++			isr.u4IrqStatus[0] = done;
++			if (copy_to_user((void __user *)arg, &isr, sizeof(isr)))
++				return -EFAULT;
++			return 0;
++		}
++		usleep_range(50, 200);
++	} while (time_before(jiffies, deadline));
++
++	dev_warn_ratelimited(vc->dev, "WAITISR poll timeout %lums (st=0x%08x)\n",
++			     ms, done);
++	return 0;	/* let userspace continue / retry, like a spurious wake */
++}
++
++static long vcodec_alloc(struct vcodec_shim *vc, unsigned long arg)
++{
++	VAL_MEMORY_T m;
++	struct vcodec_buf *b;
++
++	if (copy_from_user(&m, (void __user *)arg, sizeof(m)))
++		return -EFAULT;
++
++	b = kzalloc(sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return -ENOMEM;
++
++	b->size = (size_t)m.u4MemSize;
++	b->cpu = dma_alloc_coherent(vc->dev, b->size, &b->dma, GFP_KERNEL);
++	if (!b->cpu) {
++		kfree(b);
++		return -ENOMEM;
++	}
++
++	mutex_lock(&vc->buf_lock);
++	list_add(&b->node, &vc->bufs);
++	mutex_unlock(&vc->buf_lock);
++
++	/* userspace mmaps using the physical address it gets back here */
++	m.pvMemPa_ext64 = 0;
++	m.pvMemVa_ext64 = 0;
++	m.pvMemPa = (VAL_VOID_T *)(uintptr_t)b->dma;
++	m.pvMemVa = (VAL_VOID_T *)(uintptr_t)b->dma;	/* opaque to userspace */
++	if (copy_to_user((void __user *)arg, &m, sizeof(m)))
++		return -EFAULT;
++
++	dev_dbg(vc->dev, "ALLOC %zu -> pa 0x%llx\n", b->size, (u64)b->dma);
++	return 0;
++}
++
++static long vcodec_free(struct vcodec_shim *vc, unsigned long arg)
++{
++	VAL_MEMORY_T m;
++	struct vcodec_buf *b, *tmp;
++	dma_addr_t pa;
++
++	if (copy_from_user(&m, (void __user *)arg, sizeof(m)))
++		return -EFAULT;
++	pa = (dma_addr_t)(uintptr_t)m.pvMemPa;
++
++	mutex_lock(&vc->buf_lock);
++	list_for_each_entry_safe(b, tmp, &vc->bufs, node) {
++		if (b->dma == pa) {
++			list_del(&b->node);
++			mutex_unlock(&vc->buf_lock);
++			dma_free_coherent(vc->dev, b->size, b->cpu, b->dma);
++			kfree(b);
++			return 0;
++		}
++	}
++	mutex_unlock(&vc->buf_lock);
++	dev_warn(vc->dev, "FREE: unknown pa 0x%llx\n", (u64)pa);
++	return 0;
++}
++
++static long vcodec_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct vcodec_shim *vc = g_vc;
++
++	switch (cmd) {
++	case VCODEC_LOCKHW:
++		mutex_lock(&vc->hw_lock);
++		return 0;
++	case VCODEC_UNLOCKHW:
++		mutex_unlock(&vc->hw_lock);
++		return 0;
++	case VCODEC_WAITISR:
++		return vcodec_waitisr(vc, arg);
++	case VCODEC_ALLOC_NON_CACHE_BUFFER:
++		return vcodec_alloc(vc, arg);
++	case VCODEC_FREE_NON_CACHE_BUFFER:
++		return vcodec_free(vc, arg);
++	case VCODEC_GET_CORE_NUMBER: {
++		int n = 1;
++
++		if (copy_to_user((void __user *)arg, &n, sizeof(n)))
++			return -EFAULT;
++		return 0;
++	}
++	/* accepted as no-op success: lock-init, thread id, power/EMI/DVFS, MB */
++	case VCODEC_INITHWLOCK:
++	case VCODEC_DEINITHWLOCK:
++	case VCODEC_SET_THREAD_ID:
++	case VCODEC_INC_PWR_USER:
++	case VCODEC_DEC_PWR_USER:
++	case VCODEC_INC_ENC_EMI_USER:
++	case VCODEC_DEC_ENC_EMI_USER:
++	case VCODEC_INC_DEC_EMI_USER:
++	case VCODEC_DEC_DEC_EMI_USER:
++	case VCODEC_GET_CPU_LOADING_INFO:
++	case VCODEC_GET_CORE_LOADING:
++	case VCODEC_SET_CPU_OPP_LIMIT:
++	case VCODEC_MB:
++		return 0;
++	default:
++		/* Be permissive: unknown 'M' ioctls succeed so the userspace
++		 * state machine isn't aborted. Logged for triage. */
++		if (_IOC_TYPE(cmd) == MFV_IOC_MAGIC) {
++			dev_info_ratelimited(vc->dev,
++				"unhandled ioctl nr=0x%x -> success\n",
++				_IOC_NR(cmd));
++			return 0;
++		}
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations vcodec_fops = {
++	.owner		= THIS_MODULE,
++	.mmap		= vcodec_mmap,
++	.unlocked_ioctl	= vcodec_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,	/* NULL on 32-bit; harmless */
++};
++
++/* -------------------------------------------------------------- probe/remove */
++
++static int vcodec_larb_link(struct vcodec_shim *vc)
++{
++	struct device_node *np;
++	struct platform_device *larb_pdev;
++	int ret;
++
++	np = of_parse_phandle(vc->dev->of_node, "mediatek,larb", 0);
++	if (!np) {
++		dev_err(vc->dev, "missing mediatek,larb phandle\n");
++		return -EINVAL;
++	}
++	larb_pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!larb_pdev)
++		return -EPROBE_DEFER;
++	if (!platform_get_drvdata(larb_pdev)) {	/* larb driver not bound yet */
++		put_device(&larb_pdev->dev);
++		return -EPROBE_DEFER;
++	}
++	vc->larb_dev = &larb_pdev->dev;
++
++	/* Same approach as the lima MT7623 fix: model the larb as a PM
++	 * supplier and hold it resumed for our bound lifetime so the VPU
++	 * register block (behind larb1 + MT2701_POWER_DOMAIN_VDEC) is on. */
++	vc->larb_link = device_link_add(vc->dev, vc->larb_dev,
++					DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
++	if (!vc->larb_link) {
++		dev_err(vc->dev, "failed to link SMI larb\n");
++		put_device(vc->larb_dev);
++		return -EINVAL;
++	}
++	ret = pm_runtime_resume_and_get(vc->larb_dev);
++	if (ret) {
++		dev_err(vc->dev, "failed to power SMI larb: %d\n", ret);
++		device_link_del(vc->larb_link);
++		put_device(vc->larb_dev);
++		return ret;
++	}
++	return 0;
++}
++
++static int vcodec_probe(struct platform_device *pdev)
++{
++	struct vcodec_shim *vc;
++	int ret;
++
++	vc = devm_kzalloc(&pdev->dev, sizeof(*vc), GFP_KERNEL);
++	if (!vc)
++		return -ENOMEM;
++	vc->dev = &pdev->dev;
++	mutex_init(&vc->hw_lock);
++	mutex_init(&vc->buf_lock);
++	INIT_LIST_HEAD(&vc->bufs);
++
++	ret = dma_set_mask_and_coherent(vc->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	vc->vdec_base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(vc->vdec_base))
++		return PTR_ERR(vc->vdec_base);
++
++	ret = vcodec_larb_link(vc);
++	if (ret)
++		return ret;
++
++	vc->mdev.minor = MISC_DYNAMIC_MINOR;
++	vc->mdev.name = "Vcodec";	/* -> /dev/Vcodec */
++	vc->mdev.fops = &vcodec_fops;
++	ret = misc_register(&vc->mdev);
++	if (ret) {
++		dev_err(vc->dev, "misc_register failed: %d\n", ret);
++		goto err_larb;
++	}
++
++	platform_set_drvdata(pdev, vc);
++	g_vc = vc;
++	dev_info(vc->dev, "/dev/Vcodec ready (vdec@%pa, larb powered)\n",
++		 &pdev->resource[0].start);
++	return 0;
++
++err_larb:
++	pm_runtime_put(vc->larb_dev);
++	device_link_del(vc->larb_link);
++	put_device(vc->larb_dev);
++	return ret;
++}
++
++static void vcodec_remove(struct platform_device *pdev)
++{
++	struct vcodec_shim *vc = platform_get_drvdata(pdev);
++	struct vcodec_buf *b, *tmp;
++
++	misc_deregister(&vc->mdev);
++	list_for_each_entry_safe(b, tmp, &vc->bufs, node) {
++		list_del(&b->node);
++		dma_free_coherent(vc->dev, b->size, b->cpu, b->dma);
++		kfree(b);
++	}
++	pm_runtime_put(vc->larb_dev);
++	device_link_del(vc->larb_link);
++	put_device(vc->larb_dev);
++	g_vc = NULL;
++}
++
++static const struct of_device_id vcodec_of_ids[] = {
++	{ .compatible = "mediatek,mt7623-vcodec-shim" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, vcodec_of_ids);
++
++static struct platform_driver vcodec_driver = {
++	.probe	= vcodec_probe,
++	.remove	= vcodec_remove,
++	.driver	= {
++		.name		= "mtk-vcodec-shim",
++		.of_match_table	= vcodec_of_ids,
++	},
++};
++module_platform_driver(vcodec_driver);
++
++MODULE_DESCRIPTION("MT7623 /dev/Vcodec shim for the prebuilt MTK VPU userspace");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/mtk-vcodec-shim/vcodec_shim_abi.h b/drivers/misc/mtk-vcodec-shim/vcodec_shim_abi.h
+new file mode 100644
+index 000000000000..c4fea340b1f2
+--- /dev/null
++++ b/drivers/misc/mtk-vcodec-shim/vcodec_shim_abi.h
+@@ -0,0 +1,155 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * /dev/Vcodec ABI — vendored verbatim from the MediaTek android-mtk-3.18
++ * videocodec driver so the prebuilt armhf userspace (libvcodec_utility.so)
++ * sees byte-identical ioctl argument layouts.
++ *
++ * ioctl numbers: mt8173/videocodec_kernel_driver.h  (MFV_IOC_MAGIC = 'M')
++ * struct/enum types: videocodec/include/val_types_public.h
++ *
++ * Target is 32-bit ARM (MT7623, arch/arm) with 32-bit userspace, so the
++ * u64-extended unions below resolve to the same layout the blob was built for.
++ * Do NOT "tidy" these structs — the offsets are the ABI contract.
++ */
++#ifndef _VCODEC_SHIM_ABI_H_
++#define _VCODEC_SHIM_ABI_H_
++
++#include <linux/types.h>
++
++/* ---- base types (val_types_public.h) ---- */
++typedef void			VAL_VOID_T;
++typedef char			VAL_BOOL_T;
++typedef unsigned char		VAL_UINT8_T;
++typedef unsigned int		VAL_UINT32_T;
++typedef unsigned long long	VAL_UINT64_T;
++typedef unsigned long		VAL_ULONG_T;
++
++#define IRQ_STATUS_MAX_NUM	16
++#define VCODEC_THREAD_MAX_NUM	16
++
++typedef enum _VAL_DRIVER_TYPE_T {
++	VAL_DRIVER_TYPE_NONE = 0,
++	VAL_DRIVER_TYPE_MP4_ENC,
++	VAL_DRIVER_TYPE_MP4_DEC,
++	VAL_DRIVER_TYPE_H263_ENC,
++	VAL_DRIVER_TYPE_H263_DEC,
++	VAL_DRIVER_TYPE_H264_ENC,
++	VAL_DRIVER_TYPE_H264_DEC,
++	VAL_DRIVER_TYPE_SORENSON_SPARK_DEC,
++	VAL_DRIVER_TYPE_VC1_SP_DEC,
++	VAL_DRIVER_TYPE_RV9_DEC,
++	VAL_DRIVER_TYPE_MP1_MP2_DEC,
++	VAL_DRIVER_TYPE_XVID_DEC,
++	VAL_DRIVER_TYPE_DIVX4_DIVX5_DEC,
++	VAL_DRIVER_TYPE_VC1_MP_WMV9_DEC,
++	VAL_DRIVER_TYPE_RV8_DEC,
++	VAL_DRIVER_TYPE_WMV7_DEC,
++	VAL_DRIVER_TYPE_WMV8_DEC,
++	VAL_DRIVER_TYPE_AVS_DEC,
++	VAL_DRIVER_TYPE_DIVX_3_11_DEC,
++	VAL_DRIVER_TYPE_H264_DEC_MAIN,
++	VAL_DRIVER_TYPE_H264_DEC_MAIN_CABAC,
++	VAL_DRIVER_TYPE_VP8_DEC,
++	VAL_DRIVER_TYPE_MP2_DEC,
++	VAL_DRIVER_TYPE_VP9_DEC,
++	VAL_DRIVER_TYPE_VP8_ENC,
++	VAL_DRIVER_TYPE_VC1_ADV_DEC,
++	VAL_DRIVER_TYPE_VC1_DEC,
++	VAL_DRIVER_TYPE_JPEG_ENC,
++	VAL_DRIVER_TYPE_HEVC_ENC,
++	VAL_DRIVER_TYPE_HEVC_DEC,
++	VAL_DRIVER_TYPE_H264_ENC_LIVEPHOTO,
++	VAL_DRIVER_TYPE_MAX = 0xFFFFFFFF
++} VAL_DRIVER_TYPE_T;
++
++typedef enum _VAL_MEM_TYPE_T {
++	VAL_MEM_TYPE_FOR_SW = 0,
++	VAL_MEM_TYPE_FOR_HW_CACHEABLE,
++	VAL_MEM_TYPE_FOR_HW_CACHEABLE_MCI,
++	VAL_MEM_TYPE_FOR_HW_NONCACHEABLE,
++	VAL_MEM_TYPE_MAX = 0xFFFFFFFF
++} VAL_MEM_TYPE_T;
++
++typedef enum _VAL_MEM_ALIGN_T {
++	VAL_MEM_ALIGN_1 = 1,
++	VAL_MEM_ALIGN_MAX = 0xFFFFFFFF
++} VAL_MEM_ALIGN_T;
++
++typedef enum _VAL_MEM_CODEC_T {
++	VAL_MEM_CODEC_FOR_VENC = 0,
++	VAL_MEM_CODEC_FOR_VDEC,
++	VAL_MEM_CODEC_MAX = 0xFFFFFFFF
++} VAL_MEM_CODEC_T;
++
++/* ---- VCODEC_WAITISR arg ---- */
++typedef struct _VAL_ISR_T {
++	VAL_VOID_T	*pvHandle;
++	VAL_UINT32_T	u4HandleSize;
++	VAL_DRIVER_TYPE_T eDriverType;
++	VAL_VOID_T	*pvIsrFunction;
++	VAL_VOID_T	*pvReserved;
++	VAL_UINT32_T	u4ReservedSize;
++	VAL_UINT32_T	u4TimeoutMs;
++	VAL_UINT32_T	u4IrqStatusNum;
++	VAL_UINT32_T	u4IrqStatus[IRQ_STATUS_MAX_NUM];
++} VAL_ISR_T;
++
++/* ---- VCODEC_LOCKHW / VCODEC_UNLOCKHW arg ---- */
++typedef struct _VAL_HW_LOCK_T {
++	VAL_VOID_T	*pvHandle;
++	VAL_UINT32_T	u4HandleSize;
++	VAL_VOID_T	*pvLock;
++	VAL_UINT32_T	u4TimeoutMs;
++	VAL_VOID_T	*pvReserved;
++	VAL_UINT32_T	u4ReservedSize;
++	VAL_DRIVER_TYPE_T eDriverType;
++	VAL_BOOL_T	bSecureInst;
++} VAL_HW_LOCK_T;
++
++/* ---- VCODEC_ALLOC/FREE_NON_CACHE_BUFFER arg (u64-extended unions) ---- */
++typedef struct _VAL_MEMORY_T {
++	VAL_MEM_TYPE_T	eMemType;
++	union { VAL_ULONG_T u4MemSize;       VAL_UINT64_T u4MemSize_ext64; };
++	union { VAL_VOID_T *pvMemVa;         VAL_UINT64_T pvMemVa_ext64; };
++	union { VAL_VOID_T *pvMemPa;         VAL_UINT64_T pvMemPa_ext64; };
++	VAL_MEM_ALIGN_T	eAlignment;
++	union { VAL_VOID_T *pvAlignMemVa;    VAL_UINT64_T pvAlignMemVa_ext64; };
++	union { VAL_VOID_T *pvAlignMemPa;    VAL_UINT64_T pvAlignMemPa_ext64; };
++	VAL_MEM_CODEC_T	eMemCodec;
++	VAL_UINT32_T	i4IonShareFd;
++	union { VAL_VOID_T *pIonBufhandle;   VAL_UINT64_T pIonBufhandle_ext64; };
++	union { VAL_VOID_T *pvReserved;      VAL_UINT64_T pvReserved_ext64; };
++	union { VAL_ULONG_T u4ReservedSize;  VAL_UINT64_T u4ReservedSize_ext64; };
++} VAL_MEMORY_T;
++
++/* ---- VCODEC_SET_THREAD_ID arg ---- */
++typedef struct _VAL_VCODEC_THREAD_ID_T {
++	VAL_UINT32_T	u4tid1;
++	VAL_UINT32_T	u4tid2;
++	VAL_UINT32_T	u4VCodecThreadNum;
++	VAL_UINT32_T	u4VCodecThreadID[VCODEC_THREAD_MAX_NUM];
++} VAL_VCODEC_THREAD_ID_T;
++
++/* ---- ioctl numbers (mt8173/videocodec_kernel_driver.h) ---- */
++#define MFV_IOC_MAGIC			'M'
++#define VCODEC_WAITISR			_IOW(MFV_IOC_MAGIC, 0x0b, unsigned int)
++#define VCODEC_LOCKHW			_IOW(MFV_IOC_MAGIC, 0x0d, unsigned int)
++#define VCODEC_INC_ENC_EMI_USER		_IOW(MFV_IOC_MAGIC, 0x15, unsigned int)
++#define VCODEC_DEC_ENC_EMI_USER		_IOW(MFV_IOC_MAGIC, 0x16, unsigned int)
++#define VCODEC_INC_DEC_EMI_USER		_IOW(MFV_IOC_MAGIC, 0x17, unsigned int)
++#define VCODEC_DEC_DEC_EMI_USER		_IOW(MFV_IOC_MAGIC, 0x18, unsigned int)
++#define VCODEC_INITHWLOCK		_IOW(MFV_IOC_MAGIC, 0x20, unsigned int)
++#define VCODEC_DEINITHWLOCK		_IOW(MFV_IOC_MAGIC, 0x21, unsigned int)
++#define VCODEC_ALLOC_NON_CACHE_BUFFER	_IOW(MFV_IOC_MAGIC, 0x22, unsigned int)
++#define VCODEC_FREE_NON_CACHE_BUFFER	_IOW(MFV_IOC_MAGIC, 0x23, unsigned int)
++#define VCODEC_SET_THREAD_ID		_IOW(MFV_IOC_MAGIC, 0x24, unsigned int)
++#define VCODEC_INC_PWR_USER		_IOW(MFV_IOC_MAGIC, 0x27, unsigned int)
++#define VCODEC_DEC_PWR_USER		_IOW(MFV_IOC_MAGIC, 0x28, unsigned int)
++#define VCODEC_GET_CPU_LOADING_INFO	_IOW(MFV_IOC_MAGIC, 0x29, unsigned int)
++#define VCODEC_GET_CORE_LOADING		_IOW(MFV_IOC_MAGIC, 0x30, unsigned int)
++#define VCODEC_GET_CORE_NUMBER		_IOW(MFV_IOC_MAGIC, 0x31, unsigned int)
++#define VCODEC_SET_CPU_OPP_LIMIT	_IOW(MFV_IOC_MAGIC, 0x32, unsigned int)
++#define VCODEC_UNLOCKHW			_IOW(MFV_IOC_MAGIC, 0x33, unsigned int)
++#define VCODEC_MB			_IOW(MFV_IOC_MAGIC, 0x34, unsigned int)
++
++#endif /* _VCODEC_SHIM_ABI_H_ */
+-- 
+2.52.0
+

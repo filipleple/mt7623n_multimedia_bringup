@@ -1,0 +1,26 @@
+From 4ba553557b918f797ec4c6e61c6349ebff9f957e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Filip=20Lewi=C5=84ski?= <filip.lewinski@3mdeb.com>
+Date: Thu, 25 Jun 2026 13:22:35 +0200
+Subject: [PATCH 3/5] arch/arm/configs/mt7623n_evb_fwu_defconfig: enable
+ PHY_MTK_HDMI
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Filip Lewiński <filip.lewinski@3mdeb.com>
+---
+ arch/arm/configs/mt7623n_evb_fwu_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/configs/mt7623n_evb_fwu_defconfig b/arch/arm/configs/mt7623n_evb_fwu_defconfig
+index be9e0b2a691b..e5632b20d0ef 100644
+--- a/arch/arm/configs/mt7623n_evb_fwu_defconfig
++++ b/arch/arm/configs/mt7623n_evb_fwu_defconfig
+@@ -730,3 +730,4 @@ CONFIG_POWER_RESET_MT6397_RTC=y
+ 
+ #CONFIG_NET_MEDIATEK_HW_QOS=m
+ 
++CONFIG_PHY_MTK_HDMI=y
+-- 
+2.52.0
+

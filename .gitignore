@@ -1,0 +1,40 @@
+# ─────────────────────────────────────────────────────────────────────────
+# Everything large / binary / external / regenerable lives under artifacts/
+# and is NOT tracked. Provenance + checksums are recorded in reference/ARTIFACTS.md
+# so these can always be re-obtained. Keep the repo to docs/scripts/patches/RE.
+# ─────────────────────────────────────────────────────────────────────────
+artifacts/
+
+# Belt-and-suspenders: never accidentally commit these anywhere in the tree.
+# (this repo intentionally tracks no .so/.dtb/.pdf/.img/etc.)
+*.img
+*.img.gz
+*.ext4
+*.zip
+*.tar.gz
+*.tgz
+*.deb
+*.bin
+*.dtb
+*.pdf
+*.log
+*.so
+*.ko
+zImage
+initrd.img
+
+# RE intermediates (regenerable from the blobs via analysis/ scripts)
+*.disasm
+*_strings.txt
+
+# Build outputs / SD staging (in case any land outside artifacts/)
+builds/
+output/
+BPI-BOOT/
+BPI-ROOT/
+extract61/
+old-fails/
+
+# Editor/OS noise
+*.swp
+.DS_Store

@@ -1,0 +1,57 @@
+From 49cb92265b47a891eb1fa5fc781a859e16359797 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Filip=20Lewi=C5=84ski?= <filip.lewinski@3mdeb.com>
+Date: Thu, 25 Jun 2026 14:23:23 +0200
+Subject: [PATCH 2/5] build.sh: fix prepare_SD modules_install for out-of-tree
+ builds
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+prepare_SD() cd's into the source tree and runs a bare `make modules_install`.
+With an output dir (KBUILD_OUTPUT/O), the config (.config, include/config/
+auto.conf) lives in the build dir, not the source tree, so the bare make fails:
+
+ERROR: Kernel configuration is invalid.
+     include/generated/autoconf.h or include/config/auto.conf are missing.
+
+Pass ARCH/CROSS_COMPILE/KBUILD_OUTPUT/INSTALL_MOD_PATH explicitly (matching the
+SD-card install path) so modules_install resolves against the build dir, and run
+olddefconfig+prepare first to regenerate the config headers there in case the
+pack step cleaned them. Both are no-ops for an in-tree build or an up-to-date
+output dir.
+
+Signed-off-by: Filip Lewiński <filip.lewinski@3mdeb.com>
+---
+ build.sh | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/build.sh b/build.sh
+index d351e692a5a6..25fda5636b0f 100755
+--- a/build.sh
++++ b/build.sh
+@@ -949,7 +949,21 @@ function prepare_SD {
+ 	if [[ -e ./$board.itb ]];then
+ 		cp ./$board.itb $kerndir/$board.itb
+ 	fi
+-	make modules_install
++	# modules_install must target the build output dir (where .config lives).
++	# ARCH/CROSS_COMPILE/KBUILD_OUTPUT are exported, but pass them explicitly
++	# (as the SD-card path above does) since a bare make here resolves against
++	# the source tree and fails with "include/config/auto.conf ... missing".
++	#
++	# Run a full (incremental) build first so the output dir is complete:
++	# modules_install needs vmlinux.o/Module.symvers (for modpost), modules.order,
++	# modules.builtin and the .ko files. Building only "modules" is not enough --
++	# modpost fails with "vmlinux.o is missing" if vmlinux wasn't built here. The
++	# bare make (default "all" target = vmlinux + image + modules) is a fast no-op
++	# when the dir is already up to date, and rebuilds whatever is missing if not.
++	make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE KBUILD_OUTPUT=$KBUILD_OUTPUT olddefconfig
++	make -j${numproc} ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE KBUILD_OUTPUT=$KBUILD_OUTPUT
++	make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE KBUILD_OUTPUT=$KBUILD_OUTPUT \
++		INSTALL_MOD_PATH=$INSTALL_MOD_PATH modules_install
+ 
+ 	#Add CryptoDev Module if exists or Blacklist
+ 	CRYPTODEV="utils/cryptodev/cryptodev-linux/cryptodev.ko"
+-- 
+2.52.0
+

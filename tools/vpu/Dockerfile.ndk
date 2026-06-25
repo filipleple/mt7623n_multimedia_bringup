@@ -1,0 +1,18 @@
+# Minimal Android NDK cross-compiler for the MT7623 VPU userspace probes.
+# Builds bionic armeabi-v7a (32-bit) binaries targeting API 23 (Android 6),
+# matching the prebuilt MTK blobs and the BPI-R2's Android 6 system image.
+#
+#   docker build -t ndk-armv7 -f tools/Dockerfile.ndk tools/
+#   docker run --rm -v "$PWD":/work ndk-armv7 \
+#       sh -c '$CC -o vcodec_probe vcodec_probe.c -ldl'
+#   file vcodec_probe     # -> ELF 32-bit ARM, interpreter /system/bin/linker
+#
+FROM debian:bookworm-slim
+ARG NDK=android-ndk-r26d
+RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -sLo /tmp/ndk.zip "https://dl.google.com/android/repository/${NDK}-linux.zip" \
+ && unzip -q /tmp/ndk.zip -d /opt && rm /tmp/ndk.zip
+# armv7a + API 23 wrapper clang (32-bit ARM, the BPI-R2 target)
+ENV CC=/opt/${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi23-clang
+WORKDIR /work

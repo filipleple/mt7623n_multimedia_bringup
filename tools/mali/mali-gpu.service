@@ -1,0 +1,13 @@
+[Unit]
+Description=Power MT7623 SMI larb so lima (Mali-450 GPU) can bind
+# Devices live under /sys early; run after basic sysfs/udev is up.
+After=systemd-udev-settle.service sysinit.target
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mali-smi-fixup.sh
+
+[Install]
+WantedBy=multi-user.target
